@@ -1631,6 +1631,46 @@ class WebSocketReader(threading.Thread):
         threading.Thread.__init__(self, name="WebSocketReader")
         self.daemon=True
         self._websocket = wsk
+        self._fragmented_type = None
+        self._fragmented_data = []
+
+    def _handle_data_frame(self, fin, opcode, payload):
+        """Handle a text/binary/continuation frame.
+
+        Returns (type, data) when a complete message is assembled, or None
+        when more continuation frames are expected.
+        """
+        if opcode == 1:  # TEXT
+            if self._fragmented_type is not None:
+                raise Exception("Received new text frame while fragmentation in progress.")
+            if fin:
+                return (WebSocket.DATA_STRING, utils.bytes_to_str(payload, "utf8"))
+            self._fragmented_type = WebSocket.DATA_STRING
+            self._fragmented_data = [payload]
+            return None
+        elif opcode == 2:  # BYTES
+            if self._fragmented_type is not None:
+                raise Exception("Received new binary frame while fragmentation in progress.")
+            if fin:
+                return (WebSocket.DATA_BYTES, payload)
+            self._fragmented_type = WebSocket.DATA_BYTES
+            self._fragmented_data = [payload]
+            return None
+        elif opcode == 0:  # CONTINUATION
+            if self._fragmented_type is None:
+                raise Exception("Received continuation frame without fragmentation in progress.")
+            self._fragmented_data.append(payload)
+            if fin:
+                assembled = utils.bytes_join(self._fragmented_data)
+                tp = self._fragmented_type
+                self._fragmented_type = None
+                self._fragmented_data = []
+                if tp == WebSocket.DATA_STRING:
+                    return (tp, utils.bytes_to_str(assembled, "utf8"))
+                return (tp, assembled)
+            return None
+        else:
+            raise Exception("Unknown data opcode: " + str(opcode))
 
     def _read_fully(self, sock, ln):
         data = []
@@ -1662,9 +1702,9 @@ class WebSocketReader(threading.Thread):
                     bt0=utils.bytes_get(data,0)
                     bt1=utils.bytes_get(data,1)                    
                     fin=bt0 >> 7
-                    if fin==False:
-                        raise Exception("TODO continuation frame.")
                     opcode=bt0 & 0xF
+                    if opcode in (8, 9, 10) and fin == False:
+                        raise Exception("Control frame must not be fragmented.")
                     if bt1 <= 125:
                         lendt = bt1
                     elif bt1 == 126:
@@ -1690,10 +1730,10 @@ class WebSocketReader(threading.Thread):
                     else:
                         bfireclose=not self._websocket.is_close()
                         break
-                    if opcode == 1: #TEXT
-                        self._websocket.fire_data(WebSocket.DATA_STRING, utils.bytes_to_str(data,"utf8"))
-                    elif opcode == 2: #BYTES
-                        self._websocket.fire_data(WebSocket.DATA_BYTES, data)
+                    if opcode in (1, 2, 0): #TEXT, BYTES, CONTINUATION
+                        result = self._handle_data_frame(fin, opcode, data)
+                        if result is not None:
+                            self._websocket.fire_data(result[0], result[1])
                     elif opcode == 9: #PING
                         #print("SESSION - PONG RICEVUTO!")
                         continue
